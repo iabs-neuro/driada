@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased]
+
+### Changed behaviour
+
+- **Periodic discrete features exclude the shifts that reproduce them** — a stimulus delivered on a fixed schedule (light, sound, electric stimulation) reproduces itself under a circular shift by its period, so such shuffles carried the true relation, inflated the null distribution and made responsive neurons non-significant. `Experiment` (and `add_feature`) measures, for every discrete feature with at most 8 values, how well the feature shifted by `s` is predicted from the feature itself (maximal correlation; for a binary feature the absolute autocorrelation). A feature whose self-resemblance comes back to 0.6 after the lobe around zero shift is periodic; for it every shift with self-resemblance of 0.1 or more is removed from its `shuffle_mask`, and a warning gives the number of shifts left. Non-periodic features (bouts of behaviour, trial states, a jittered schedule) and continuous features keep their masks. New module `driada.experiment.periodic_shifts`
+- **Shuffles always land on valid shifts** — when rejection resampling did not find a valid shift for a shuffle within 100 rounds, the invalid shift was kept without notice. Such shuffles are now drawn from the valid shifts of their pair; a pair with no valid shift at all raises a warning that its p-value is not reliable. Results with few masked shifts are unchanged
+
 ## [1.2.0] - 2026-10-15
 
 **Type-based feature representations in INTENSE, now the default**

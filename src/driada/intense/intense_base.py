@@ -165,6 +165,59 @@ def _find_invalid_shifts(random_shifts, valid_map):
     return ~valid_map[ii, jj, random_shifts]
 
 
+def _resample_invalid_shifts(random_shifts, valid_map, rng, n_shifts, n_rounds=100):
+    """
+    Replace invalid shifts in place with valid ones.
+
+    Rejection resampling is used first; it is fast when most shifts are
+    valid. Shifts still invalid after ``n_rounds`` (a pair with few valid
+    shifts, e.g. for a periodic stimulus) are drawn directly from the valid
+    shifts of their pair.
+
+    Parameters
+    ----------
+    random_shifts : np.ndarray, shape (n1, n2, nsh)
+        Shift indices, modified in place.
+    valid_map : np.ndarray, shape (n1, n2, n_shifts), dtype=bool
+        Validity map from _build_shift_valid_map.
+    rng : np.random.RandomState
+        Random generator for the replacements.
+    n_shifts : int
+        Number of distinct shift indices.
+    n_rounds : int, default=100
+        Maximum number of rejection rounds.
+
+    Warns
+    -----
+    UserWarning
+        If a pair has no valid shift at all. Its shuffles stay on excluded
+        shifts and its p-value is not reliable.
+    """
+    for _ in range(n_rounds):
+        bad = _find_invalid_shifts(random_shifts, valid_map)
+        n_bad = bad.sum()
+        if n_bad == 0:
+            return
+        random_shifts[bad] = rng.randint(0, n_shifts, size=n_bad).astype(np.int32)
+
+    bad = _find_invalid_shifts(random_shifts, valid_map)
+    n_empty = 0
+    for i, j in zip(*np.nonzero(bad.any(axis=2))):
+        valid = np.flatnonzero(valid_map[i, j])
+        if len(valid) == 0:
+            n_empty += 1
+            continue
+        idx = np.flatnonzero(bad[i, j])
+        random_shifts[i, j, idx] = rng.choice(valid, size=len(idx)).astype(np.int32)
+    if n_empty:
+        warnings.warn(
+            f"{n_empty} pairs have no valid shift for the null distribution; their "
+            "p-values are not reliable. The shuffle masks exclude every shift, e.g. "
+            "for a cyclic stimulation protocol.",
+            stacklevel=3,
+        )
+
+
 def _generate_random_shifts_grid(ts_bunch1, ts_bunch2, optimal_delays, nsh, seed, ds=1):
     """
     Generate all random shifts upfront for all pairs.
@@ -218,12 +271,7 @@ def _generate_random_shifts_grid(ts_bunch1, ts_bunch2, optimal_delays, nsh, seed
 
     # Rejection loop: find invalid shifts, replace them, repeat until convergence
     if needs_correction:
-        for _ in range(100):
-            bad = _find_invalid_shifts(random_shifts, valid_map)
-            n_bad = bad.sum()
-            if n_bad == 0:
-                break
-            random_shifts[bad] = rng.randint(0, n_shifts, size=n_bad).astype(np.int32)
+        _resample_invalid_shifts(random_shifts, valid_map, rng, n_shifts)
 
     return random_shifts
 
@@ -592,12 +640,7 @@ def scan_pairs(
             ts_bunch1, ts_bunch2, optimal_delays, ds
         )
         if needs_correction:
-            for _ in range(100):
-                bad = _find_invalid_shifts(random_shifts, valid_map)
-                n_bad = bad.sum()
-                if n_bad == 0:
-                    break
-                random_shifts[bad] = _rng.randint(0, n_shifts, size=n_bad).astype(np.int32)
+            _resample_invalid_shifts(random_shifts, valid_map, _rng, n_shifts)
 
     # Pre-generate noise for FFT cache path (avoids per-pair RandomState)
     if fft_cache is not None:
