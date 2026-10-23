@@ -15,7 +15,7 @@ from .neuron import (
 )
 from .event_detection import CA_SHIFT_N_TOFF
 from .event_detection import MIN_FEAT_SHIFT_SEC
-from .periodic_shifts import mask_periodic_feature
+from .periodic_shifts import periodic_feature_period
 from ..utils.data import get_hash, populate_nested_dict
 from ..information.info_base import get_1d_mi
 from ..intense.intense_base import get_multicomp_correction_thr
@@ -116,22 +116,22 @@ def check_dynamic_features(dynamic_features):
         raise ValueError("Dynamic features have different lengths:\n" + "\n".join(length_info))
 
 
-def _mask_periodic_shifts(name, ts):
-    """Exclude the self-resembling shifts of a periodic discrete feature.
+def _warn_periodic_feature(name, ts, fps):
+    """Tell the user that a feature gets block-rotation shuffles in INTENSE.
 
     A periodically delivered stimulus reproduces itself under a shift by its
-    period, so such shifts are not surrogates; see
-    :mod:`driada.experiment.periodic_shifts`. The user is warned because the
-    rule changes the null distribution and may leave few shifts to test with.
+    period, so INTENSE rotates it inside blocks of one period instead of
+    shifting it; see :mod:`driada.experiment.periodic_shifts`. The user is
+    warned because this changes the null distribution, and a wrong period
+    would make it wrong.
     """
-    excluded = mask_periodic_feature(ts)
-    if excluded is None:
+    period = periodic_feature_period(ts)
+    if period is None:
         return
-    n_valid = int(ts.shuffle_mask.sum())
+    length = f"{period / fps:.3g} s ({period} frames)" if fps else f"{period} frames"
     warnings.warn(
-        f"Feature '{name}' is periodic: {excluded:.0%} of circular shifts reproduce "
-        f"it and are excluded from INTENSE shuffles; {n_valid} of "
-        f"{len(ts.shuffle_mask)} shifts remain valid.",
+        f"Feature '{name}' is periodic with period {length}; its INTENSE "
+        "significance uses block-rotation surrogates.",
         stacklevel=3,
     )
 
@@ -601,7 +601,7 @@ class Experiment:
                 feat_ts.shuffle_mask[-min_feat_shift:] = False
         for feat_id, feat_ts in self.dynamic_features.items():
             if isinstance(feat_ts, TimeSeries):
-                _mask_periodic_shifts(feat_id, feat_ts)
+                _warn_periodic_feature(feat_id, feat_ts, fps)
 
         # Store experiment-level metadata
         self.metadata = metadata
@@ -926,7 +926,7 @@ class Experiment:
             ts.shuffle_mask[:min_feat_shift] = False
             ts.shuffle_mask[-min_feat_shift:] = False
         if isinstance(ts, TimeSeries):
-            _mask_periodic_shifts(name, ts)
+            _warn_periodic_feature(name, ts, fps)
 
         self.dynamic_features[name] = ts
         setattr(self, name, ts)

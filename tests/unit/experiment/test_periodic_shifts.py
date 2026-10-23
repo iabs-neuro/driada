@@ -1,4 +1,4 @@
-"""Tests for shuffle masks of periodic discrete features."""
+"""Tests for periodic discrete features and their block-rotation surrogates."""
 
 import warnings
 
@@ -8,21 +8,30 @@ import pytest
 from driada.experiment.exp_base import Experiment
 from driada.experiment.event_detection import MIN_FEAT_SHIFT_SEC
 from driada.experiment.periodic_shifts import (
-    PERIODIC_SHIFT_CORR_THR,
-    mask_periodic_feature,
-    periodic_shift_exclusion,
+    feature_cycle_period,
+    periodic_feature_period,
     shift_self_resemblance,
 )
 from driada.information.info_base import TimeSeries
+from driada.information.info_fft import block_rotate, mi_cd_block_fft, mi_cd_fft
 from driada.intense.intense_base import _find_invalid_shifts, _resample_invalid_shifts
 
 N = 6000
 PERIOD = 200
 ON = 50
+FPS = 20.0
 
 
 def _square(n=N, period=PERIOD, on=ON):
     return ((np.arange(n) % period) < on).astype(int)
+
+
+def _schedule(on_s, period_s, n=12000):
+    return _square(n, int(period_s * FPS), int(on_s * FPS))
+
+
+def _cyclic(n=N, state=50):
+    return (np.arange(n) // state) % 3
 
 
 def _bouts(seed, n=N):
@@ -71,50 +80,74 @@ class TestSelfResemblance:
         assert np.all(r[1:] == 0)
 
 
-class TestPeriodicShiftExclusion:
+class TestFeatureCyclePeriod:
 
-    def test_square_wave_excludes_periods_and_keeps_a_band(self):
-        excl = periodic_shift_exclusion(_square())
-        assert excl is not None
-        for k in range(N // PERIOD):
-            assert excl[k * PERIOD]
-        assert excl[1] and excl[-1]
-        assert 0 < (~excl).sum() < N
-        r = shift_self_resemblance(_square())
-        assert np.all(r[~excl] < PERIODIC_SHIFT_CORR_THR)
+    @pytest.mark.parametrize("on_s, period_s", [(5, 20), (1, 10), (10, 20)])
+    def test_fixed_schedules(self, on_s, period_s):
+        assert feature_cycle_period(_schedule(on_s, period_s)) == int(period_s * FPS)
 
-    def test_cyclic_protocol_excludes_every_shift(self):
-        x = np.tile(np.repeat([0, 1, 2], 50), 40)
-        assert periodic_shift_exclusion(x).all()
+    def test_cyclic_protocol_gets_whole_cycle(self):
+        # A shift by one state maps the protocol onto itself up to relabelling,
+        # but rotating within such blocks would leave the stimulus in place.
+        assert feature_cycle_period(_cyclic()) == 150
+
+    def test_shortest_of_equal_peaks(self):
+        x = _square()
+        assert feature_cycle_period(x) == PERIOD
+        assert feature_cycle_period(x[:N - 37]) == PERIOD
 
     @pytest.mark.parametrize("seed", range(5))
-    def test_aperiodic_features_are_not_periodic(self, seed):
+    def test_aperiodic_features_have_no_period(self, seed):
         rng = np.random.default_rng(seed)
-        assert periodic_shift_exclusion(rng.integers(0, 2, N)) is None
-        assert periodic_shift_exclusion(_bouts(seed)) is None
-        assert periodic_shift_exclusion(_jittered(seed)) is None
+        assert feature_cycle_period(rng.integers(0, 2, N)) is None
+        assert feature_cycle_period(_bouts(seed)) is None
+        assert feature_cycle_period(_jittered(seed)) is None
+
+    def test_many_states_and_constant(self):
+        assert feature_cycle_period(np.arange(N) // 10 % 20) is None
+        assert feature_cycle_period(np.zeros(N, dtype=int)) is None
+
+    def test_only_discrete_features(self):
+        cont = TimeSeries(np.sin(2 * np.pi * np.arange(N) / PERIOD), discrete=False)
+        assert periodic_feature_period(cont) is None
+        disc = TimeSeries(_square().astype(float), discrete=True)
+        assert periodic_feature_period(disc) == PERIOD
 
 
-class TestMaskPeriodicFeature:
+class TestBlockFFT:
 
-    def test_discrete_periodic_feature_is_masked(self):
-        ts = TimeSeries(_square().astype(float), discrete=True)
-        before = ts.shuffle_mask.copy()
-        frac = mask_periodic_feature(ts)
-        assert frac is not None and 0 < frac < 1
-        assert not ts.shuffle_mask[PERIOD]
-        # The rule only removes shifts.
-        assert np.all(ts.shuffle_mask <= before)
+    def _data(self, n, seed=0):
+        rng = np.random.default_rng(seed)
+        x = _square(n)
+        z = rng.standard_normal(n) + 0.5 * x
+        return z, x, rng
 
-    def test_continuous_feature_is_unchanged(self):
-        ts = TimeSeries(np.sin(2 * np.pi * np.arange(N) / PERIOD), discrete=False)
-        assert mask_periodic_feature(ts) is None
-        assert ts.shuffle_mask.all()
+    @pytest.mark.parametrize("n", [N, N - 37])
+    def test_equals_direct_rotation(self, n):
+        # n - 37 leaves an incomplete last block.
+        z, x, rng = self._data(n)
+        n_blocks = -(-n // PERIOD)
+        phases = rng.integers(0, PERIOD, size=(20, n_blocks))
+        fast = mi_cd_block_fft(z, x, PERIOD, phases)
+        direct = [mi_cd_fft(z, block_rotate(x, PERIOD, p), np.array([0]))[0] for p in phases]
+        np.testing.assert_allclose(fast, direct, rtol=0, atol=1e-12)
 
-    def test_many_states_are_unchanged(self):
-        ts = TimeSeries((np.arange(N) // 10 % 20).astype(float), discrete=True)
-        assert mask_periodic_feature(ts) is None
-        assert ts.shuffle_mask.all()
+    def test_one_block_is_circular_shift(self):
+        z, x, rng = self._data(N)
+        shifts = rng.integers(0, N, size=50)
+        np.testing.assert_allclose(
+            mi_cd_block_fft(z, x, N, shifts[:, None]),
+            mi_cd_fft(z, x, shifts),
+            rtol=0, atol=1e-12,
+        )
+
+    def test_multiclass(self):
+        rng = np.random.default_rng(3)
+        x = _cyclic()
+        z = rng.standard_normal(N) + 0.3 * (x == 1)
+        phases = rng.integers(0, 150, size=(10, N // 150))
+        direct = [mi_cd_fft(z, block_rotate(x, 150, p), np.array([0]))[0] for p in phases]
+        np.testing.assert_allclose(mi_cd_block_fft(z, x, 150, phases), direct, atol=1e-12)
 
 
 def _make_exp(features):
@@ -126,7 +159,7 @@ def _make_exp(features):
             calcium=calcium,
             spikes=None,
             exp_identificators={},
-            static_features={"fps": 20.0},
+            static_features={"fps": FPS},
             dynamic_features={
                 k: TimeSeries(v.astype(float), discrete=True, name=k) for k, v in features.items()
             },
@@ -135,29 +168,34 @@ def _make_exp(features):
     return exp, [str(w.message) for w in caught if "is periodic" in str(w.message)]
 
 
+def _min_shift_mask():
+    min_shift = int(MIN_FEAT_SHIFT_SEC * FPS)
+    expected = np.ones(N, dtype=bool)
+    expected[:min_shift] = False
+    expected[-min_shift:] = False
+    return expected
+
+
 class TestExperimentIntegration:
 
-    def test_periodic_feature_masked_with_warning(self):
+    def test_periodic_feature_warns_and_keeps_mask(self):
         exp, msgs = _make_exp({"light": _square(), "bouts": _bouts(1)})
-        light = exp.dynamic_features["light"].shuffle_mask
-        assert not light[PERIOD] and not light[2 * PERIOD]
-        assert len(msgs) == 1 and "'light'" in msgs[0]
+        np.testing.assert_array_equal(exp.dynamic_features["light"].shuffle_mask, _min_shift_mask())
+        assert len(msgs) == 1
+        assert "'light'" in msgs[0] and "period 10 s (200 frames)" in msgs[0]
+        assert "block-rotation" in msgs[0]
 
     def test_aperiodic_feature_keeps_min_shift_mask(self):
-        exp, _ = _make_exp({"bouts": _bouts(1)})
-        mask = exp.dynamic_features["bouts"].shuffle_mask
-        min_shift = int(MIN_FEAT_SHIFT_SEC * 20.0)
-        expected = np.ones(N, dtype=bool)
-        expected[:min_shift] = False
-        expected[-min_shift:] = False
-        np.testing.assert_array_equal(mask, expected)
+        exp, msgs = _make_exp({"bouts": _bouts(1)})
+        np.testing.assert_array_equal(exp.dynamic_features["bouts"].shuffle_mask, _min_shift_mask())
+        assert msgs == []
 
-    def test_add_feature_masks_periodic_feature(self):
+    def test_add_feature_warns_for_periodic_feature(self):
         exp, _ = _make_exp({"bouts": _bouts(1)})
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
             exp.add_feature("light", _square().astype(float), ts_type="discrete")
-        assert not exp.dynamic_features["light"].shuffle_mask[PERIOD]
+        np.testing.assert_array_equal(exp.dynamic_features["light"].shuffle_mask, _min_shift_mask())
         assert any("is periodic" in str(w.message) for w in caught)
 
 

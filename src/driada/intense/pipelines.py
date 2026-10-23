@@ -1111,6 +1111,7 @@ def compute_feat_feat_significance(
         duplicate_behavior="ignore",  # Default behavior for feature-feature comparison
         engine=engine,
         profile=profile,
+        periodic_null=False,  # Feature-feature pairs keep circular shifts
         )
 
         # Extract matrices from results
@@ -1421,6 +1422,7 @@ def compute_cell_cell_significance(
         duplicate_behavior="ignore",  # Default behavior for cell-cell comparison
         engine="auto",  # FFT optimization when applicable
         profile=profile,
+        periodic_null=False,  # Neurons are not stimulus schedules
         )
 
         # Extract matrices from results
