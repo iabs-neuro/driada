@@ -15,6 +15,7 @@ from .neuron import (
 )
 from .event_detection import CA_SHIFT_N_TOFF
 from .event_detection import MIN_FEAT_SHIFT_SEC
+from .periodic_shifts import periodic_feature_period
 from ..utils.data import get_hash, populate_nested_dict
 from ..information.info_base import get_1d_mi
 from ..intense.intense_base import get_multicomp_correction_thr
@@ -113,6 +114,26 @@ def check_dynamic_features(dynamic_features):
         # Create informative error message
         length_info = [f"  {feat}: {length} timepoints" for feat, length in dfeat_lengths.items()]
         raise ValueError("Dynamic features have different lengths:\n" + "\n".join(length_info))
+
+
+def _warn_periodic_feature(name, ts, fps):
+    """Tell the user that a feature gets block-rotation shuffles in INTENSE.
+
+    A periodically delivered stimulus reproduces itself under a shift by its
+    period, so INTENSE rotates it inside blocks of one period instead of
+    shifting it; see :mod:`driada.experiment.periodic_shifts`. The user is
+    warned because this changes the null distribution, and a wrong period
+    would make it wrong.
+    """
+    period = periodic_feature_period(ts)
+    if period is None:
+        return
+    length = f"{period / fps:.3g} s ({period} frames)" if fps else f"{period} frames"
+    warnings.warn(
+        f"Feature '{name}' is periodic with period {length}; its INTENSE "
+        "significance uses block-rotation surrogates.",
+        stacklevel=3,
+    )
 
 
 class Experiment:
@@ -578,6 +599,9 @@ class Experiment:
             if isinstance(feat_ts, (TimeSeries, MultiTimeSeries)):
                 feat_ts.shuffle_mask[:min_feat_shift] = False
                 feat_ts.shuffle_mask[-min_feat_shift:] = False
+        for feat_id, feat_ts in self.dynamic_features.items():
+            if isinstance(feat_ts, TimeSeries):
+                _warn_periodic_feature(feat_id, feat_ts, fps)
 
         # Store experiment-level metadata
         self.metadata = metadata
@@ -901,6 +925,8 @@ class Experiment:
             min_feat_shift = int(MIN_FEAT_SHIFT_SEC * fps)
             ts.shuffle_mask[:min_feat_shift] = False
             ts.shuffle_mask[-min_feat_shift:] = False
+        if isinstance(ts, TimeSeries):
+            _warn_periodic_feature(name, ts, fps)
 
         self.dynamic_features[name] = ts
         setattr(self, name, ts)

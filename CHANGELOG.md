@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased]
+
+### Changed behaviour
+
+- **Periodic discrete features get block-rotation shuffles** — a stimulus delivered on a fixed schedule (light, sound, electric stimulation) reproduces itself under a circular shift by its period, and shifts that differ by whole periods give the same surrogate, so circular shuffles carried the true relation and made responsive neurons non-significant. INTENSE now detects, for every discrete feature with at most 8 values, whether it is periodic: its maximal correlation with its own shifted copy (for a binary feature the absolute autocorrelation) comes back to 0.6 after the lobe around zero shift. The period is the shift that maps every state onto itself (for a cyclic protocol A -> B -> C the whole cycle). For a continuous signal paired with such a feature, the true value is unchanged, and every shuffle aligns the feature at the optimal delay and rotates it circularly inside each block of one period by its own random phase; MI is computed for all shuffles at once by the new `mi_cd_block_fft` in `driada.information.info_fft`. Phases are seeded by `seed` and the pair names, so cached, uncached and parallel runs agree. Block shuffles are implemented for `metric='mi'` with `mi_estimator='gcmi'`; with other metrics, and for discrete signals such as spikes, such pairs are not tested, with a warning, and are never reported significant; multivariate signals keep circular shifts. `compute_me_stats(periodic_null=True)` controls the rule; feature-feature and neuron-neuron significance keep circular shifts. Non-periodic features (bouts of behaviour, trial states, a jittered schedule), continuous and multivariate features are unchanged. `Experiment` and `add_feature` warn about periodic features with their period. New module `driada.experiment.periodic_shifts` with `feature_cycle_period`
+- **Shuffles always land on valid shifts** — when rejection resampling did not find a valid shift for a shuffle within 100 rounds, the invalid shift was kept without notice. Such shuffles are now drawn from the valid shifts of their pair; a pair with no valid shift at all raises a warning that its p-value is not reliable. Results with few masked shifts are unchanged
+
 ## [1.2.2] - 2026-10-20
 
 **Scripts of the eLife manuscript reproduce version 10.0 of the paper**

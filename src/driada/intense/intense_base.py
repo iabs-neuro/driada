@@ -1,6 +1,7 @@
 import time
 import multiprocessing
 import warnings
+import zlib
 from contextlib import contextmanager
 
 import numpy as np
@@ -26,6 +27,7 @@ from ..information.info_base import (
     get_multi_mi,
     get_sim,
 )
+from ..information.info_fft import mi_cd_block_fft
 from ..utils.data import nested_dict_to_seq_of_tables, add_names_to_nested_dict
 from .io import IntenseResults
 from .validation import (
@@ -165,6 +167,59 @@ def _find_invalid_shifts(random_shifts, valid_map):
     return ~valid_map[ii, jj, random_shifts]
 
 
+def _resample_invalid_shifts(random_shifts, valid_map, rng, n_shifts, n_rounds=100):
+    """
+    Replace invalid shifts in place with valid ones.
+
+    Rejection resampling is used first; it is fast when most shifts are
+    valid. Shifts still invalid after ``n_rounds`` (a pair with few valid
+    shifts, e.g. for a periodic stimulus) are drawn directly from the valid
+    shifts of their pair.
+
+    Parameters
+    ----------
+    random_shifts : np.ndarray, shape (n1, n2, nsh)
+        Shift indices, modified in place.
+    valid_map : np.ndarray, shape (n1, n2, n_shifts), dtype=bool
+        Validity map from _build_shift_valid_map.
+    rng : np.random.RandomState
+        Random generator for the replacements.
+    n_shifts : int
+        Number of distinct shift indices.
+    n_rounds : int, default=100
+        Maximum number of rejection rounds.
+
+    Warns
+    -----
+    UserWarning
+        If a pair has no valid shift at all. Its shuffles stay on excluded
+        shifts and its p-value is not reliable.
+    """
+    for _ in range(n_rounds):
+        bad = _find_invalid_shifts(random_shifts, valid_map)
+        n_bad = bad.sum()
+        if n_bad == 0:
+            return
+        random_shifts[bad] = rng.randint(0, n_shifts, size=n_bad).astype(np.int32)
+
+    bad = _find_invalid_shifts(random_shifts, valid_map)
+    n_empty = 0
+    for i, j in zip(*np.nonzero(bad.any(axis=2))):
+        valid = np.flatnonzero(valid_map[i, j])
+        if len(valid) == 0:
+            n_empty += 1
+            continue
+        idx = np.flatnonzero(bad[i, j])
+        random_shifts[i, j, idx] = rng.choice(valid, size=len(idx)).astype(np.int32)
+    if n_empty:
+        warnings.warn(
+            f"{n_empty} pairs have no valid shift for the null distribution; their "
+            "p-values are not reliable. The shuffle masks exclude every shift, e.g. "
+            "for a cyclic stimulation protocol.",
+            stacklevel=3,
+        )
+
+
 def _generate_random_shifts_grid(ts_bunch1, ts_bunch2, optimal_delays, nsh, seed, ds=1):
     """
     Generate all random shifts upfront for all pairs.
@@ -218,14 +273,125 @@ def _generate_random_shifts_grid(ts_bunch1, ts_bunch2, optimal_delays, nsh, seed
 
     # Rejection loop: find invalid shifts, replace them, repeat until convergence
     if needs_correction:
-        for _ in range(100):
-            bad = _find_invalid_shifts(random_shifts, valid_map)
-            n_bad = bad.sum()
-            if n_bad == 0:
-                break
-            random_shifts[bad] = rng.randint(0, n_shifts, size=n_bad).astype(np.int32)
+        _resample_invalid_shifts(random_shifts, valid_map, rng, n_shifts)
 
     return random_shifts
+
+
+def _detect_feature_periods(ts_bunch1, ts_bunch2):
+    """Periods of the periodic discrete features of ts_bunch2.
+
+    A feature reproduces itself under circular shifts by its period, so its
+    shuffles are drawn by rotation inside blocks of one period instead (see
+    :func:`driada.information.info_fft.mi_cd_block_fft`). Only univariate
+    discrete features are checked, and only if ts_bunch1 has a univariate
+    series to pair them with.
+
+    Parameters
+    ----------
+    ts_bunch1 : list of TimeSeries or MultiTimeSeries
+        First set of time series (neurons).
+    ts_bunch2 : list of TimeSeries or MultiTimeSeries
+        Second set of time series (features).
+
+    Returns
+    -------
+    dict
+        Period in frames, by the key of the feature (_get_ts_key). Features
+        that are not periodic are absent.
+    """
+    # Local import: driada.experiment imports this module.
+    from ..experiment.periodic_shifts import periodic_feature_period
+
+    periods = {}
+    if not any(isinstance(ts, TimeSeries) for ts in ts_bunch1):
+        return periods
+    checked = set()
+    for ts in ts_bunch2:
+        if not isinstance(ts, TimeSeries) or not ts.discrete:
+            continue
+        key = _get_ts_key(ts)
+        if key in checked:
+            continue
+        checked.add(key)
+        period = periodic_feature_period(ts)
+        if period is not None:
+            periods[key] = period
+    return periods
+
+
+def _block_null_period(ts1, ts2, feature_periods):
+    """Period of the pair's feature if it needs block-rotation shuffles, else None.
+
+    Pairs of a univariate series with a periodic feature need them; pairs
+    with a multivariate series keep circular shifts.
+    """
+    if not feature_periods or not isinstance(ts1, TimeSeries):
+        return None
+    if not isinstance(ts2, TimeSeries):
+        return None
+    return feature_periods.get(_get_ts_key(ts2))
+
+
+def _block_null_supported(ts1, metric, mi_estimator):
+    # Block-rotation shuffles exist only for the Gaussian-copula MI of a
+    # continuous signal and a discrete feature.
+    return not ts1.discrete and metric == "mi" and mi_estimator == "gcmi"
+
+
+def _block_null_shuffles(ts1, ts2, period, opt_delay, nsh, ds, seed):
+    """Shuffled MI of a neuron and a periodic feature rotated in blocks.
+
+    The feature is aligned to the neuron at the optimal delay, as for the
+    true value, and then rotated inside every block of one period by a phase
+    drawn uniformly over the block. The phases come from a generator seeded
+    by ``seed`` and the names of the pair, so they do not depend on the
+    order of pairs, on parallel splitting or on the FFT cache, and draw
+    nothing from the generators of the other pairs.
+
+    Parameters
+    ----------
+    ts1 : TimeSeries
+        Continuous time series (neuron).
+    ts2 : TimeSeries
+        Periodic discrete feature.
+    period : int
+        Period of the feature in frames.
+    opt_delay : int
+        Optimal delay of the pair in frames.
+    nsh : int
+        Number of shuffles.
+    ds : int
+        Downsampling factor.
+    seed : int
+        Base random seed.
+
+    Returns
+    -------
+    ndarray, shape (nsh,)
+        MI of every shuffle, in bits.
+    """
+    z = ts1.copula_normal_data[::ds]
+    x = np.roll(ts2.int_data[::ds], opt_delay // ds)
+    n = len(z)
+    block_len = min(max(int(round(period / ds)), 1), n)
+    n_blocks = -(-n // block_len)
+    lengths = np.full(n_blocks, block_len)
+    lengths[-1] = n - (n_blocks - 1) * block_len
+    pair_key = f"{_get_ts_key(ts1)}\x00{_get_ts_key(ts2)}".encode()
+    rng = np.random.RandomState((int(seed) + zlib.crc32(pair_key)) % 2**32)
+    phases = rng.randint(0, lengths, size=(nsh, n_blocks))
+    return mi_cd_block_fft(z, x, block_len, phases)
+
+
+def _warn_unsupported_block_null(names, metric, mi_estimator):
+    warnings.warn(
+        f"Periodic discrete features {sorted(names)} need block-rotation shuffles, "
+        "which are implemented for continuous signals with metric='mi' and "
+        f"mi_estimator='gcmi' only (got metric='{metric}', mi_estimator='{mi_estimator}'). "
+        "Their other pairs are not tested and are never reported significant.",
+        stacklevel=3,
+    )
 
 
 @dataclass
@@ -474,6 +640,7 @@ def scan_pairs(
     engine="auto",
     fft_cache: dict = None,
     mi_estimator_kwargs=None,
+    feature_periods: dict = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """
     Calculate similarity metric and shuffled distributions for pairs of time series.
@@ -522,12 +689,22 @@ def scan_pairs(
         data extraction.
     mi_estimator_kwargs : dict, optional
         Additional keyword arguments passed to the MI estimator function.
+    feature_periods : dict, optional
+        Periods in frames of the periodic discrete features of ts_bunch2, by
+        _get_ts_key. Shuffles of a continuous series of ts_bunch1 against such
+        a feature rotate the feature inside blocks of one period instead of
+        shifting it (only for metric='mi' with mi_estimator='gcmi'; for other
+        metrics and for discrete series of ts_bunch1 such pairs get NaN and a
+        warning). If None, the periods are
+        detected here; pass an empty dict to use circular shifts for all
+        pairs.
 
     Returns
     -------
     random_shifts : np.ndarray
         Array of shape (len(ts_bunch1), len(ts_bunch2), nsh) containing
-        random shifts used for shuffled distribution computation.
+        random shifts used for shuffled distribution computation. Pairs with
+        a periodic feature do not use them.
     me_total : np.ndarray
         Array of shape (len(ts_bunch1), len(ts_bunch2), nsh+1). Contains true metric
         values at index 0 and shuffled values at indices 1:nsh+1.
@@ -592,18 +769,36 @@ def scan_pairs(
             ts_bunch1, ts_bunch2, optimal_delays, ds
         )
         if needs_correction:
-            for _ in range(100):
-                bad = _find_invalid_shifts(random_shifts, valid_map)
-                n_bad = bad.sum()
-                if n_bad == 0:
-                    break
-                random_shifts[bad] = _rng.randint(0, n_shifts, size=n_bad).astype(np.int32)
+            _resample_invalid_shifts(random_shifts, valid_map, _rng, n_shifts)
 
     # Pre-generate noise for FFT cache path (avoids per-pair RandomState)
     if fft_cache is not None:
         _noise_rng = np.random.RandomState(seed)
         _noise_true = _noise_rng.random(size=(n1, n2)).astype(np.float32) * noise_const
         _noise_shuffles = _noise_rng.random(size=(n1, n2, nsh)).astype(np.float32) * noise_const
+
+    if feature_periods is None:
+        feature_periods = _detect_feature_periods(ts_bunch1, ts_bunch2)
+    unsupported_features = set()
+
+    def _apply_block_null(i, ts1, j, ts2, noise):
+        # Replaces the circular-shift shuffles of a pair with a periodic
+        # feature; called after the true value is written. Returns False for
+        # other pairs.
+        period = _block_null_period(ts1, ts2, feature_periods)
+        if period is None:
+            return False
+        if _block_null_supported(ts1, metric, mi_estimator):
+            me_table_shuffles[i, j, :] = _block_null_shuffles(
+                ts1, ts2, period, optimal_delays[i, j], nsh, ds, seed
+            ) + noise
+        else:
+            # Circular shifts would reproduce the feature, so no null is
+            # available and the pair must not come out significant.
+            unsupported_features.add(_get_ts_key(ts2))
+            me_table[i, j] = np.nan
+            me_table_shuffles[i, j, :] = np.nan
+        return True
 
     # calculate similarity metric arrays
     for i, ts1 in tqdm.tqdm(
@@ -647,6 +842,9 @@ def scan_pairs(
                 me_table[i, cached_js_arr] = me0_vals + _noise_true[i, cached_js_arr]
                 me_table_shuffles[i, cached_js_arr, :] = shuffle_vals + _noise_shuffles[i, cached_js_arr, :]
 
+                for j in cached_js:
+                    _apply_block_null(i, ts1, j, ts_bunch2[j], _noise_shuffles[i, j, :])
+
             # Non-FFT-able pairs (cache entry was None): loop fallback
             for j in uncached_js:
                 ts2 = ts_bunch2[j]
@@ -662,6 +860,8 @@ def scan_pairs(
                 )
                 me_table[i, j] = me0 + pair_rng.random() * noise_const
                 random_noise = pair_rng.random(size=nsh) * noise_const
+                if _apply_block_null(i, ts1, j, ts2, random_noise):
+                    continue
                 for k, shift in enumerate(random_shifts[i, j, :]):
                     me = get_sim(
                         ts1, ts2, metric, ds=ds, shift=shift,
@@ -687,11 +887,12 @@ def scan_pairs(
 
                         opt_shift = optimal_delays[i, j] // ds
                         me0 = compute_fn(data1, data2, np.array([opt_shift]))[0]
-                        shuffle_mis = compute_fn(data1, data2, random_shifts[i, j, :])
 
                         me_table[i, j] = me0 + pair_rng.random() * noise_const
                         random_noise = pair_rng.random(size=nsh) * noise_const
-                        me_table_shuffles[i, j, :] = shuffle_mis + random_noise
+                        if not _apply_block_null(i, ts1, j, ts2, random_noise):
+                            shuffle_mis = compute_fn(data1, data2, random_shifts[i, j, :])
+                            me_table_shuffles[i, j, :] = shuffle_mis + random_noise
 
                     else:
                         # Original loop path (no FFT available)
@@ -704,6 +905,8 @@ def scan_pairs(
                         )
                         me_table[i, j] = me0 + pair_rng.random() * noise_const
                         random_noise = pair_rng.random(size=nsh) * noise_const
+                        if _apply_block_null(i, ts1, j, ts2, random_noise):
+                            continue
                         for k, shift in enumerate(random_shifts[i, j, :]):
                             me = get_sim(
                                 ts1, ts2, metric, ds=ds, shift=shift,
@@ -711,6 +914,9 @@ def scan_pairs(
                                 mi_estimator_kwargs=mi_estimator_kwargs,
                             )
                             me_table_shuffles[i, j, k] = me + random_noise[k]
+
+    if unsupported_features:
+        _warn_unsupported_block_null(unsupported_features, metric, mi_estimator)
 
     me_total = np.dstack((me_table, me_table_shuffles))
 
@@ -732,6 +938,7 @@ def scan_pairs_parallel(
     engine="auto",
     fft_cache: dict = None,
     mi_estimator_kwargs=None,
+    feature_periods: dict = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """
     Calculate metric values and shuffles for time series pairs using parallel processing.
@@ -776,6 +983,9 @@ def scan_pairs_parallel(
         data extraction. If None, FFT type is computed fresh for each pair.
     mi_estimator_kwargs : dict, optional
         Additional keyword arguments passed to the MI estimator function.
+    feature_periods : dict, optional
+        Periods of the periodic discrete features of ts_bunch2, see
+        scan_pairs. If None, they are detected here.
 
     Returns
     -------
@@ -850,6 +1060,21 @@ def scan_pairs_parallel(
         ts_bunch1, ts_bunch2, optimal_delays, nsh, seed if seed is not None else 0, ds
     )
 
+    # Detected once here rather than in every worker
+    if feature_periods is None:
+        feature_periods = _detect_feature_periods(ts_bunch1, ts_bunch2)
+    # Workers of a process pool cannot show warnings, so it is raised here.
+    unsupported = {
+        _get_ts_key(ts2)
+        for i, ts1 in enumerate(ts_bunch1)
+        for j, ts2 in enumerate(ts_bunch2)
+        if mask[i, j] == 1
+        and _block_null_period(ts1, ts2, feature_periods) is not None
+        and not _block_null_supported(ts1, metric, mi_estimator)
+    }
+    if unsupported:
+        _warn_unsupported_block_null(unsupported, metric, mi_estimator)
+
     # Limit n_jobs to number of items to avoid empty worker splits
     n_jobs_effective = min(n_jobs, len(ts_bunch1))
     if n_jobs_effective < n_jobs:
@@ -893,6 +1118,7 @@ def scan_pairs_parallel(
                 engine=engine,
                 fft_cache=split_caches[worker_idx],
                 mi_estimator_kwargs=mi_estimator_kwargs,
+                feature_periods=feature_periods,
             )
             for worker_idx, small_ts_bunch in enumerate(split_ts_bunch1)
         )
@@ -921,6 +1147,7 @@ def scan_pairs_router(
     engine="auto",
     fft_cache: dict = None,
     mi_estimator_kwargs=None,
+    feature_periods: dict = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """
     Route metric computation to parallel or sequential implementation.
@@ -967,6 +1194,9 @@ def scan_pairs_router(
         fresh for each pair. Use _build_fft_cache() to create this cache.
     mi_estimator_kwargs : dict, optional
         Additional keyword arguments passed to the MI estimator function.
+    feature_periods : dict, optional
+        Periods of the periodic discrete features of ts_bunch2, see
+        scan_pairs. If None, they are detected when the pairs are scanned.
 
     Returns
     -------
@@ -1023,6 +1253,7 @@ def scan_pairs_router(
             engine=engine,
             fft_cache=fft_cache,
             mi_estimator_kwargs=mi_estimator_kwargs,
+            feature_periods=feature_periods,
         )
 
     else:
@@ -1041,6 +1272,7 @@ def scan_pairs_router(
             engine=engine,
             fft_cache=fft_cache,
             mi_estimator_kwargs=mi_estimator_kwargs,
+            feature_periods=feature_periods,
         )
 
     return random_shifts, me_total
@@ -1063,6 +1295,7 @@ def scan_stage(
     fft_cache: dict = None,
     verbose: bool = True,
     mi_estimator_kwargs=None,
+    feature_periods: dict = None,
 ) -> tuple[dict, dict, dict]:
     """
     Execute a single stage of INTENSE computation.
@@ -1112,6 +1345,9 @@ def scan_stage(
         Whether to print stage information.
     mi_estimator_kwargs : dict, optional
         Additional keyword arguments passed to the MI estimator function.
+    feature_periods : dict, optional
+        Periods of the periodic discrete features of ts_bunch2, see
+        scan_pairs. If None, they are detected when the pairs are scanned.
 
     Returns
     -------
@@ -1149,6 +1385,7 @@ def scan_stage(
         engine=engine,
         fft_cache=fft_cache,
         mi_estimator_kwargs=mi_estimator_kwargs,
+        feature_periods=feature_periods,
     )
 
     # 2. Compute stats
@@ -1233,6 +1470,7 @@ def compute_me_stats(
     engine="auto",
     store_random_shifts=False,
     profile=False,
+    periodic_null=True,
 ):
     """
     Calculates similarity metric statistics for TimeSeries or MultiTimeSeries pairs
@@ -1376,6 +1614,19 @@ def compute_me_stats(
         - 'stage2_pair_scanning': stage 2 pair scanning (if applicable)
         - 'total': sum of all timing sections
 
+    periodic_null : bool, default=True
+        Whether a periodic discrete feature of ts_bunch2 (a stimulus on a
+        fixed schedule, see :func:`driada.experiment.periodic_shifts.feature_cycle_period`)
+        paired with a continuous series of ts_bunch1 gets block-rotation
+        shuffles: the feature is rotated inside blocks of one period, each by
+        its own random phase, because circular shifts by whole periods
+        reproduce it. Implemented for metric='mi' with mi_estimator='gcmi';
+        with other metrics, and for discrete series of ts_bunch1 (spikes),
+        such pairs are not tested, with a warning. Multivariate series keep
+        circular shifts. Set to
+        False when ts_bunch2 is not a set of stimuli (feature-feature or
+        neuron-neuron comparisons).
+
     Returns
     -------
     stats : dict of dict of dicts
@@ -1516,6 +1767,24 @@ def compute_me_stats(
                 else:  # warn
                     print(f"Warning: {msg}")
 
+        feature_periods = _detect_feature_periods(ts_bunch1, ts_bunch2) if periodic_null else {}
+        if feature_periods:
+            untestable = np.array([
+                [
+                    _block_null_period(ts1, ts2, feature_periods) is not None
+                    and not _block_null_supported(ts1, metric, mi_estimator)
+                    for ts2 in ts_bunch2
+                ]
+                for ts1 in ts_bunch1
+            ])
+            if untestable.any():
+                _warn_unsupported_block_null(
+                    {_get_ts_key(ts_bunch2[j]) for j in np.flatnonzero(untestable.any(axis=0))},
+                    metric, mi_estimator,
+                )
+                precomputed_mask_stage1[untestable] = 0
+                precomputed_mask_stage2[untestable] = 0
+
         optimal_delays = np.zeros((n1, n2), dtype=int)
 
         # Validate skip_delays indices before use
@@ -1633,6 +1902,7 @@ def compute_me_stats(
                     fft_cache=fft_cache,
                     verbose=False,  # We handle verbose output here
                     mi_estimator_kwargs=mi_estimator_kwargs,
+                    feature_periods=feature_periods,
                 )
 
                 # Extract results from scan_stage
@@ -1728,6 +1998,7 @@ def compute_me_stats(
                     fft_cache=fft_cache,
                     verbose=False,  # We handle verbose output here
                     mi_estimator_kwargs=mi_estimator_kwargs,
+                    feature_periods=feature_periods,
                 )
 
                 # Extract results from scan_stage
