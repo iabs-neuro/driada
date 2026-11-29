@@ -17,6 +17,8 @@ Univariate:
     compute_pearson_batch_fft : Pearson r between two 1D continuous variables at multiple shifts
     mi_cd_fft : MI between 1D continuous and discrete variables at multiple shifts
     compute_mi_gd_fft : Wrapper for mi_cd_fft (continuous-discrete MI)
+    mi_cd_block_fft : MI between 1D continuous and discrete variables, discrete rotated in blocks
+    block_rotate : Rotate a signal circularly inside consecutive blocks
     mi_dd_fft : MI between two discrete variables at multiple shifts
     compute_mi_dd_fft : Wrapper for mi_dd_fft (discrete-discrete MI)
 
@@ -1341,6 +1343,155 @@ def mi_cd_fft(
         return MI_all
     else:
         return MI_all[np.asarray(shifts).astype(int) % n]
+
+
+def block_rotate(x, block_len, phases):
+    """Rotate a signal circularly inside consecutive blocks.
+
+    Parameters
+    ----------
+    x : array, shape (n,)
+        Signal.
+    block_len : int
+        Block length; the last block holds the remaining ``n % block_len``
+        samples if ``n`` is not a multiple of it.
+    phases : array of int, shape (n_blocks,)
+        Rotation of each block, as in ``np.roll``.
+
+    Returns
+    -------
+    array, shape (n,)
+        Rotated copy of ``x``.
+
+    Examples
+    --------
+    >>> block_rotate(np.arange(5), 2, [1, 0, 0])
+    array([1, 0, 2, 3, 4])
+    """
+    out = np.array(x, copy=True)
+    for k, p in enumerate(phases):
+        a, b = k * block_len, min((k + 1) * block_len, len(x))
+        out[a:b] = np.roll(x[a:b], int(p))
+    return out
+
+
+def mi_cd_block_fft(
+    copnorm_z: np.ndarray,
+    discrete_x: np.ndarray,
+    block_len: int,
+    phases: np.ndarray,
+    biascorrect: bool = True,
+) -> np.ndarray:
+    """MI(continuous; discrete) with the discrete variable rotated in blocks.
+
+    The record is cut into consecutive blocks of ``block_len`` samples and the
+    discrete variable is rotated circularly inside every block by its own
+    phase (:func:`block_rotate`). This is the surrogate for a periodic
+    feature: with ``block_len`` equal to its period every surrogate is a
+    different realignment of the stimulus to the neuron, whereas circular
+    shifts that differ by whole periods give the same surrogate. With one
+    block (``block_len >= n``) it is the circular shift of :func:`mi_cd_fft`.
+
+    Parameters
+    ----------
+    copnorm_z : array, shape (n,)
+        Copula-normalized continuous variable.
+    discrete_x : array, shape (n,)
+        Discrete variable (integer labels 0 to Ym-1).
+    block_len : int
+        Block length in samples.
+    phases : array of int, shape (nsh, n_blocks)
+        Rotation of every block for every surrogate, as in ``np.roll``;
+        ``n_blocks = ceil(n / block_len)``.
+    biascorrect : bool, default=True
+        Apply the same bias correction as :func:`mi_cd_fft`. It does not
+        depend on the phases since a rotation keeps the class sizes.
+
+    Returns
+    -------
+    mi_values : array, shape (nsh,)
+        MI of every surrogate, in bits.
+
+    Notes
+    -----
+    Class-conditional sums of ``z`` and ``z**2`` are sums over blocks of
+    per-block circular correlations, each computed for all phases with one
+    FFT of the block length.
+
+    Examples
+    --------
+    >>> rng = np.random.default_rng(0)
+    >>> x = (np.arange(400) % 40 < 10).astype(int)
+    >>> z = rng.standard_normal(400) + x
+    >>> phases = rng.integers(0, 40, size=(3, 10))
+    >>> direct = [mi_cd_fft(z, block_rotate(x, 40, p), np.array([0]))[0] for p in phases]
+    >>> bool(np.allclose(mi_cd_block_fft(z, x, 40, phases), direct))
+    True
+    """
+    from scipy.special import psi  # digamma function
+    z = np.asarray(copnorm_z, dtype=float)
+    x = np.asarray(discrete_x).astype(int)
+    n = len(z)
+    phases = np.atleast_2d(np.asarray(phases).astype(int))
+    nsh = phases.shape[0]
+    block_len = int(min(max(block_len, 1), n))
+    n_full = n // block_len
+    rest = n - n_full * block_len
+    Ym = int(np.max(x) + 1)
+    ln2 = np.log(2)
+
+    var_z = np.var(z, ddof=1)
+    if var_z < 1e-10:
+        var_z = 1e-10
+    H_z = 0.5 * np.log(2 * np.pi * np.e * var_z) / ln2
+    if biascorrect and n > 2:
+        dterm_z = (ln2 - np.log(n - 1.0)) / 2.0
+        psiterm_z = psi((n - 1.0) / 2.0) / 2.0
+        H_z = H_z - (dterm_z + psiterm_z) / ln2
+
+    # Blocks of full length are transformed together; the last, shorter
+    # block separately.
+    zf = z[:n_full * block_len].reshape(n_full, block_len)
+    FFT_z = np.fft.rfft(zf, axis=1)
+    FFT_z2 = np.fft.rfft(zf ** 2, axis=1)
+    full_rows = np.arange(n_full)[None, :]
+    full_phases = phases[:, :n_full] % block_len
+    if rest:
+        zr = z[n_full * block_len:]
+        FFT_zr = np.fft.rfft(zr)
+        FFT_zr2 = np.fft.rfft(zr ** 2)
+        rest_phases = phases[:, n_full] % rest
+
+    H_cond = np.zeros(nsh)
+    for yi in range(Ym):
+        I_yi = (x == yi).astype(float)
+        n_yi = np.sum(I_yi)
+        if n_yi < 2:
+            continue
+
+        # Within a block, sum_t z(t) I(t - p) is the circular correlation at
+        # lag p, i.e. the class sum when the block of x is rolled by p.
+        FFT_I = np.conj(np.fft.rfft(I_yi[:n_full * block_len].reshape(n_full, block_len), axis=1))
+        c1 = np.fft.irfft(FFT_z * FFT_I, n=block_len, axis=1)
+        c2 = np.fft.irfft(FFT_z2 * FFT_I, n=block_len, axis=1)
+        sum_z_yi = c1[full_rows, full_phases].sum(axis=1)
+        sum_z2_yi = c2[full_rows, full_phases].sum(axis=1)
+        if rest:
+            FFT_Ir = np.conj(np.fft.rfft(I_yi[n_full * block_len:]))
+            sum_z_yi = sum_z_yi + np.fft.irfft(FFT_zr * FFT_Ir, n=rest)[rest_phases]
+            sum_z2_yi = sum_z2_yi + np.fft.irfft(FFT_zr2 * FFT_Ir, n=rest)[rest_phases]
+
+        mean_yi = sum_z_yi / n_yi
+        var_yi = (sum_z2_yi / n_yi - mean_yi**2) * n_yi / (n_yi - 1)
+        var_yi = np.maximum(var_yi, 1e-10)
+        H_yi = 0.5 * np.log(2 * np.pi * np.e * var_yi) / ln2
+        if biascorrect and n_yi > 2:
+            dterm_yi = (ln2 - np.log(n_yi - 1.0)) / 2.0
+            psiterm_yi = psi((n_yi - 1.0) / 2.0) / 2.0
+            H_yi = H_yi - (dterm_yi + psiterm_yi) / ln2
+        H_cond += n_yi / n * H_yi
+
+    return np.maximum(0, H_z - H_cond)
 
 
 def mi_dd_fft(
